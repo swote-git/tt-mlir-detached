@@ -246,13 +246,15 @@ getFusedOperands(OpOperand *fusedOperand, GenericOp producer,
                          std::move(fusedMaps));
 }
 
-static GenericOp createFusedGeneric(OpOperand *fusedOperand, GenericOp producer,
-                                    GenericOp consumer,
-                                    SmallVector<Value> &fusedInputs,
-                                    SmallVector<Value> &fusedOutputs,
-                                    SmallVector<Value> &mergedAdditionalArgs,
-                                    SmallVector<AffineMap> &fusedMaps,
-                                    PatternRewriter &rewriter) {
+// `iterationSpace` provides the fused op's grid, block factors, iterator types,
+// threads and fabric config: the consumer for producer-into-consumer fusion,
+// the producer for matmul epilogue fusion. `tagBlockingMaps` adds the
+// d2m.blocking_map hint used for intermediate buffers of elementwise chains.
+static GenericOp createFusedGeneric(
+    OpOperand *fusedOperand, GenericOp producer, GenericOp consumer,
+    SmallVector<Value> &fusedInputs, SmallVector<Value> &fusedOutputs,
+    SmallVector<Value> &mergedAdditionalArgs, SmallVector<AffineMap> &fusedMaps,
+    PatternRewriter &rewriter, GenericOp iterationSpace, bool tagBlockingMaps) {
   /////////////////////////////////////////////////////////////////////////////
   // Create fused op
   /////////////////////////////////////////////////////////////////////////////
@@ -260,9 +262,11 @@ static GenericOp createFusedGeneric(OpOperand *fusedOperand, GenericOp producer,
 
   auto fusedOp = rewriter.create<GenericOp>(
       consumer.getLoc(), fusedResultTypes, fusedInputs, fusedOutputs,
-      mergedAdditionalArgs, consumer.getGrid(), consumer.getBlockFactors(),
-      rewriter.getAffineMapArrayAttr(fusedMaps), consumer.getIteratorTypes(),
-      consumer.getThreads(), consumer.getFabricConnectionConfigAttr(),
+      mergedAdditionalArgs, iterationSpace.getGrid(),
+      iterationSpace.getBlockFactors(),
+      rewriter.getAffineMapArrayAttr(fusedMaps),
+      iterationSpace.getIteratorTypes(), iterationSpace.getThreads(),
+      iterationSpace.getFabricConnectionConfigAttr(),
       /*regions=*/1);
 
   /////////////////////////////////////////////////////////////////////////////
@@ -579,10 +583,12 @@ static GenericOp createFusedGeneric(OpOperand *fusedOperand, GenericOp producer,
   // Tag inner linalg.generic ops with their output blocking map so that the
   // allocator's reblocking can derive the correct shape for intermediate
   // buffers that have no associated generic operand.
-  for (Operation &op : fusedBlock) {
-    if (auto linalgOp = dyn_cast<linalg::LinalgOp>(&op)) {
-      AffineMap outputMap = linalgOp.getIndexingMapsArray().back();
-      op.setAttr("d2m.blocking_map", AffineMapAttr::get(outputMap));
+  if (tagBlockingMaps) {
+    for (Operation &op : fusedBlock) {
+      if (auto linalgOp = dyn_cast<linalg::LinalgOp>(&op)) {
+        AffineMap outputMap = linalgOp.getIndexingMapsArray().back();
+        op.setAttr("d2m.blocking_map", AffineMapAttr::get(outputMap));
+      }
     }
   }
 
@@ -660,20 +666,159 @@ static bool isEltwiseReductionFusable(OpOperand *fusionTargetOperand) {
   return passesSharedFusionShapeChecks(fusionTargetOperand, producer, consumer);
 }
 
+//===----------------------------------------------------------------------===//
+// Matmul epilogue fusion
+//===----------------------------------------------------------------------===//
+//
+// An all-parallel elementwise consumer of a tile_matmul reduction generic is
+// fused into the matmul's iteration space: the fused op keeps the matmul's
+// grid, block factors and iterator types, and the consumer's compute is cloned
+// after the matmul compute in the region. The region runs once per reduction
+// block, so the epilogue sees the running accumulation (the matmul output is
+// accumulated by packer L1-acc across reduction iterations) and the last
+// reduction iteration stores the epilogue of the full result. The epilogue's
+// own pack must overwrite rather than accumulate; InsertDstRegisterAccess
+// disables packer L1-acc for compute regions without a tile_matmul inside a
+// reduction loop of a generic that has one.
+
+static bool isValidMatmulEpilogueProducer(GenericOp gOp) {
+  if (!gOp.isComputeOnlyForm() || !gOp.hasPureTensorSemantics()) {
+    return false;
+  }
+  if (!gOp.hasReduction() || gOp.getNumDpsInits() != 1) {
+    return false;
+  }
+  return gOp->walk([](TileMatmulOp) { return WalkResult::interrupt(); })
+      .wasInterrupted();
+}
+
+// The producer's output map must select its leading dims in order and those
+// dims must be parallel, so the consumer's iteration space is exactly the
+// producer's leading parallel dims (e.g. (m, n, k) -> (m, n)).
+static bool isLeadingParallelProjection(GenericOp producer, AffineMap resMap) {
+  if (!resMap.isProjectedPermutation()) {
+    return false;
+  }
+  ArrayAttr iters = producer.getIteratorTypes();
+  for (unsigned i = 0; i < resMap.getNumResults(); ++i) {
+    auto dim = mlir::dyn_cast<AffineDimExpr>(resMap.getResult(i));
+    if (!dim || dim.getPosition() != i) {
+      return false;
+    }
+    auto it = mlir::cast<ttcore::IteratorTypeAttr>(iters[i]);
+    if (it.getValue() != ttcore::IteratorType::Parallel) {
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool isMatmulEpilogueFusable(OpOperand *fusionTargetOperand) {
+  if (!fusionTargetOperand) {
+    return false;
+  }
+  auto producer = fusionTargetOperand->get().getDefiningOp<GenericOp>();
+  auto consumer = dyn_cast<GenericOp>(fusionTargetOperand->getOwner());
+  if (!producer || !consumer) {
+    return false;
+  }
+  if (!isValidMatmulEpilogueProducer(producer) ||
+      !isValidElementwiseFusionTarget(consumer) ||
+      !producerResultUsedOnlyByConsumer(producer, consumer)) {
+    return false;
+  }
+  if (producer.getGrid() != consumer.getGrid()) {
+    return false;
+  }
+  AffineMap prodResMap = producer.getIndexingMap(
+      producer.getDpsInitOperand(0)->getOperandNumber());
+  if (prodResMap.getNumResults() != consumer.getNumDims() ||
+      !isLeadingParallelProjection(producer, prodResMap)) {
+    return false;
+  }
+  // The consumer reads the matmul result and writes its outputs pointwise.
+  if (!consumer.getIndexingMap(fusionTargetOperand->getOperandNumber())
+           .isIdentity()) {
+    return false;
+  }
+  for (OpOperand &init : consumer.getDpsInitsMutable()) {
+    if (!consumer.getIndexingMap(init.getOperandNumber()).isIdentity()) {
+      return false;
+    }
+  }
+  // Same blocking over the shared parallel dims.
+  SmallVector<int64_t> producerFactors = producer.getBlockFactorsValue();
+  SmallVector<int64_t> consumerFactors = consumer.getBlockFactorsValue();
+  if (consumerFactors.size() != prodResMap.getNumResults()) {
+    return false;
+  }
+  for (auto [i, factor] : llvm::enumerate(consumerFactors)) {
+    if (producerFactors[i] != factor) {
+      return false;
+    }
+  }
+  return fitsInL1PostFusion(producer, consumer) &&
+         fitsInDstPostFusion(producer, consumer);
+}
+
+// Operands in the producer's iteration space, in the order createFusedGeneric
+// expects: consumer inputs before the fused one, producer inputs, remaining
+// consumer inputs, consumer outputs. Consumer maps are composed with the
+// producer's output map (consMap o prodResMap) so that they ignore the
+// reduction dims; producer maps are kept as they are.
+static std::tuple<SmallVector<Value>, SmallVector<Value>,
+                  SmallVector<AffineMap>>
+getEpilogueFusedOperands(OpOperand *fusedOperand, GenericOp producer,
+                         GenericOp consumer) {
+  SmallVector<Value> fusedInputs;
+  SmallVector<Value> fusedOutputs;
+  SmallVector<AffineMap> fusedMaps;
+  AffineMap prodResMap = producer.getIndexingMap(
+      producer.getDpsInitOperand(0)->getOperandNumber());
+
+  auto inputs = consumer.getInputs();
+  size_t fusedIdx = fusedOperand->getOperandNumber();
+  for (size_t i = 0; i < fusedIdx; ++i) {
+    fusedInputs.push_back(inputs[i]);
+    fusedMaps.push_back(consumer.getIndexingMap(i).compose(prodResMap));
+  }
+  for (OpOperand *pi : producer.getDpsInputOperands()) {
+    fusedInputs.push_back(pi->get());
+    fusedMaps.push_back(producer.getIndexingMap(pi->getOperandNumber()));
+  }
+  for (size_t i = fusedIdx + 1; i < inputs.size(); ++i) {
+    fusedInputs.push_back(inputs[i]);
+    fusedMaps.push_back(consumer.getIndexingMap(i).compose(prodResMap));
+  }
+  for (OpOperand &co : consumer.getDpsInitsMutable()) {
+    fusedOutputs.push_back(co.get());
+    fusedMaps.push_back(
+        consumer.getIndexingMap(co.getOperandNumber()).compose(prodResMap));
+  }
+  return std::make_tuple(std::move(fusedInputs), std::move(fusedOutputs),
+                         std::move(fusedMaps));
+}
+
 // Build the fused op, redirect uses, erase the originals. Shared between the
-// elementwise-only and eltwise->reduction patterns. The fused op adopts the
-// consumer's iteration space; producer operands are remapped into it via
-// argMap o inv(prodResMap) o consMap.
+// elementwise-only, eltwise->reduction and matmul epilogue patterns. The fused
+// op adopts the consumer's iteration space (producer operands are remapped into
+// it via argMap o inv(prodResMap) o consMap), except for matmul epilogue
+// fusion, where it adopts the producer's (see getEpilogueFusedOperands).
 static void fuseOverOperand(OpOperand *fusedOperand, GenericOp producer,
-                            GenericOp consumer, PatternRewriter &rewriter) {
+                            GenericOp consumer, PatternRewriter &rewriter,
+                            bool matmulEpilogue = false) {
   auto [fusedInputs, fusedOutputs, fusedMaps] =
-      getFusedOperands(fusedOperand, producer, consumer);
+      matmulEpilogue
+          ? getEpilogueFusedOperands(fusedOperand, producer, consumer)
+          : getFusedOperands(fusedOperand, producer, consumer);
   auto mergedCaptures = llvm::to_vector(llvm::concat<Value>(
       consumer.getAdditionalArgs(), producer.getAdditionalArgs()));
 
-  GenericOp fusedOp =
-      createFusedGeneric(fusedOperand, producer, consumer, fusedInputs,
-                         fusedOutputs, mergedCaptures, fusedMaps, rewriter);
+  GenericOp fusedOp = createFusedGeneric(
+      fusedOperand, producer, consumer, fusedInputs, fusedOutputs,
+      mergedCaptures, fusedMaps, rewriter,
+      /*iterationSpace=*/matmulEpilogue ? producer : consumer,
+      /*tagBlockingMaps=*/!matmulEpilogue);
 
   for (auto [i, r] : llvm::enumerate(consumer->getResults())) {
     r.replaceAllUsesWith(fusedOp->getResult(i));
@@ -749,6 +894,37 @@ struct FuseD2MElementwiseOpsPattern : public OpRewritePattern<GenericOp> {
 } // namespace
 
 namespace {
+struct FuseD2MMatmulEpiloguePattern : public OpRewritePattern<GenericOp> {
+  using OpRewritePattern<GenericOp>::OpRewritePattern;
+
+  LogicalResult matchAndRewrite(GenericOp consumer,
+                                PatternRewriter &rewriter) const final {
+    if (!isValidElementwiseFusionTarget(consumer)) {
+      return failure();
+    }
+    assert(consumer.getNumRegions() == 1u);
+
+    OpOperand *fusedOperand = nullptr;
+    for (OpOperand *use : consumer.getDpsInputOperands()) {
+      if (isMatmulEpilogueFusable(use)) {
+        fusedOperand = use;
+        break;
+      }
+    }
+    if (!fusedOperand) {
+      return failure();
+    }
+
+    auto producer = fusedOperand->get().getDefiningOp<GenericOp>();
+    assert(producer);
+    fuseOverOperand(fusedOperand, producer, consumer, rewriter,
+                    /*matmulEpilogue=*/true);
+    return success();
+  }
+};
+} // namespace
+
+namespace {
 class D2MGenericFusion
     : public tt::d2m::impl::D2MGenericFusionBase<D2MGenericFusion> {
   using D2MGenericFusionBase::D2MGenericFusionBase;
@@ -759,6 +935,9 @@ class D2MGenericFusion
     patterns.add<FuseD2MElementwiseOpsPattern>(ctx);
     if (enableEltwiseReductionFusion) {
       patterns.add<FuseD2MEltwiseReductionOpsPattern>(ctx);
+    }
+    if (enableMatmulEpilogueFusion) {
+      patterns.add<FuseD2MMatmulEpiloguePattern>(ctx);
     }
     GreedyRewriteConfig cfg;
 
