@@ -95,7 +95,55 @@ static bool fitsInDstPostFusion(GenericOp producer, GenericOp consumer) {
   return true;
 }
 
-static bool isValidElementwiseFusionTarget(GenericOp gOp) {
+// The typecasts a matmul epilogue may contain:
+// - f32 -> bf16 whose result is only yielded: the truncation of the result;
+// - bf16 -> f32 of a block argument: the widening of a loaded input.
+// The epilogue computes on f32 between them. A typecast whose bf16 result feeds
+// another epilogue op is rejected: that value stays in the 32-bit DST, and FPU
+// dest-reuse ops read it wrongly.
+static bool isEpilogueFusableTypecast(TileTypecastOp op) {
+  auto elementType = [](Type type) {
+    return mlir::cast<ttcore::TileType>(type).getElementType();
+  };
+  Type in = elementType(op.getInput().getType());
+  Type out = elementType(op.getResult().getType());
+  if (in.isF32() && out.isBF16()) {
+    return llvm::all_of(op->getUsers(), [](Operation *user) {
+      return mlir::isa<linalg::YieldOp>(user);
+    });
+  }
+  if (in.isBF16() && out.isF32()) {
+    return mlir::isa<BlockArgument>(op.getInput());
+  }
+  return false;
+}
+
+// Typecasts carry D2M_SkipOpEltwiseFusionTrait, which keeps them out of every
+// fusion. A matmul epilogue still accepts the typecasts above: it usually ends
+// with the f32 -> bf16 truncation of the accumulated result. Two lowering
+// details make that safe:
+// - the fused kernel gets a 32-bit DST from the DST type that
+//   InsertDstRegisterAccess chose (ttkernel::kFp32DestAccAttrName), although
+//   the f32 accumulator only lives in a CB the generic allocates itself;
+// - ttkernel-control-dst-section re-runs a broadcast's init at the start of
+//   its DST section when a DST write precedes it.
+static bool hasOnlyEpilogueFusableSkipOps(GenericOp gOp) {
+  return !gOp->walk([](Operation *op) {
+               if (!op->hasTrait<D2MSkipOpEltwiseFusionTrait>()) {
+                 return WalkResult::advance();
+               }
+               if (auto typecast = dyn_cast<TileTypecastOp>(op);
+                   typecast && isEpilogueFusableTypecast(typecast)) {
+                 return WalkResult::advance();
+               }
+               return WalkResult::interrupt();
+             })
+              .wasInterrupted();
+}
+
+static bool
+isValidElementwiseFusionTarget(GenericOp gOp,
+                               bool allowEpilogueTypecasts = false) {
   if (!gOp.isComputeOnlyForm()) {
     return false;
   }
@@ -108,7 +156,8 @@ static bool isValidElementwiseFusionTarget(GenericOp gOp) {
     return false;
   }
 
-  if (gOp.hasSkipOpEltwiseFusionTrait()) {
+  if (allowEpilogueTypecasts ? !hasOnlyEpilogueFusableSkipOps(gOp)
+                             : gOp.hasSkipOpEltwiseFusionTrait()) {
     return false;
   }
 
@@ -723,8 +772,16 @@ static bool isMatmulEpilogueFusable(OpOperand *fusionTargetOperand) {
     return false;
   }
   if (!isValidMatmulEpilogueProducer(producer) ||
-      !isValidElementwiseFusionTarget(consumer) ||
+      !isValidElementwiseFusionTarget(consumer,
+                                      /*allowEpilogueTypecasts=*/true) ||
       !producerResultUsedOnlyByConsumer(producer, consumer)) {
+    return false;
+  }
+  // A fused epilogue that already contains a typecast is complete: a further
+  // consumer would read the truncated bf16 result from the 32-bit DST (see
+  // isEpilogueFusableTypecast).
+  if (producer->walk([](TileTypecastOp) { return WalkResult::interrupt(); })
+          .wasInterrupted()) {
     return false;
   }
   if (producer.getGrid() != consumer.getGrid()) {
@@ -899,7 +956,8 @@ struct FuseD2MMatmulEpiloguePattern : public OpRewritePattern<GenericOp> {
 
   LogicalResult matchAndRewrite(GenericOp consumer,
                                 PatternRewriter &rewriter) const final {
-    if (!isValidElementwiseFusionTarget(consumer)) {
+    if (!isValidElementwiseFusionTarget(consumer,
+                                        /*allowEpilogueTypecasts=*/true)) {
       return failure();
     }
     assert(consumer.getNumRegions() == 1u);
