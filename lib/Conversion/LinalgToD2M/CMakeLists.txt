@@ -9,6 +9,7 @@ add_mlir_conversion_library(TTMLIRLinalgToD2M
   MLIRFuncDialect
   MLIRIR
   MLIRLinalgDialect
+  MLIRLinalgTransforms
   MLIRMathDialect
   MLIRPass
   MLIRTensorDialect
@@ -17,4 +18,5 @@ add_mlir_conversion_library(TTMLIRLinalgToD2M
   MLIRD2MDialect
   MLIRD2MUtils
   MLIRTTCoreDialect
+  MLIRTTIRDialect
 )

@@ -124,17 +124,36 @@ def TTIRToD2M: Pass<"ttir-to-d2m", "::mlir::ModuleOp"> {
 }
 
 def ConvertLinalgToD2M: Pass<"convert-linalg-to-d2m", "::mlir::ModuleOp"> {
-  let summary = "Convert linalg.generic operations to D2M generic form.";
+  let summary = "Convert top-level linalg ops on tensors to D2M generic form.";
   let description = [{
-    This pass is the first linalg ingress into the D2M pipeline.  It lowers
-    supported tensor linalg.generic operations into the existing
-    d2m.generic/linalg.generic tile-compute nesting, inserting d2m.to_layout
-    boundaries around host tensor inputs and results.
+    Linalg ingress into the D2M pipeline, e.g. for the bodies of IREE
+    dispatches. Top-level (host tensor) linalg ops are lowered into the
+    d2m.generic / linalg.generic tile-compute nesting that TTIRToD2M produces,
+    with d2m.to_layout boundaries around host tensors. Linalg ops already
+    nested in a d2m.generic are left alone.
 
-    The initial implementation supports all-parallel elementwise
-    linalg.generic operations with affine indexing maps whose domain matches
-    the iterator space.  Reduction, contraction and convolution patterns are
-    intentionally left for follow-up extensions.
+    The pass first normalizes the IR at the tensor level:
+    - linalg.softmax is decomposed and named structured ops are generalized
+      (linalg.fill and linalg.transpose stay named);
+    - contractions are interchanged to loops (batch..., m, n, k);
+    - a reduction `combiner(f(ins), out)` is split into an elementwise generic
+      computing f and a reduction of it, and its output gets keep-dim form;
+    - input maps are brought into broadcast-identity form (result i is d_i or
+      0), transposing operands and inserting unit dims as needed;
+    - an elementwise generic with a permuted output map is computed in loop
+      order and transposed;
+    - rank-1 elementwise generics are computed on a 2-D view.
+
+    It then converts:
+    - elementwise generics (arith/math body ops, truncf/extf as tile_typecast,
+      scalar constants as tile_fill, broadcast operands via tile_bcast);
+    - contractions `out + a * b` (optionally extf'd) with a zero-filled init
+      into tile_matmul generics, including transposed B;
+    - sum/max reductions over the last one or two dims with an identity init
+      into tile_reduce_{sum,max} generics with a scaler and OOB masking;
+    - tensor.expand_shape/collapse_shape into ttir.reshape, linalg.transpose
+      into ttir.permute and remaining fills into ttir.full, which TTIRToD2M
+      lowers later in the pipeline.
   }];
   let dependentDialects = [
     "mlir::arith::ArithDialect",
@@ -143,7 +162,8 @@ def ConvertLinalgToD2M: Pass<"convert-linalg-to-d2m", "::mlir::ModuleOp"> {
     "mlir::math::MathDialect",
     "mlir::tensor::TensorDialect",
     "mlir::tt::d2m::D2MDialect",
-    "mlir::tt::ttcore::TTCoreDialect"
+    "mlir::tt::ttcore::TTCoreDialect",
+    "mlir::tt::ttir::TTIRDialect"
   ];
   let constructor = "createConvertLinalgToD2MPass()";
   let options = [
@@ -156,7 +176,8 @@ def ConvertLinalgToD2M: Pass<"convert-linalg-to-d2m", "::mlir::ModuleOp"> {
           [{::llvm::cl::values(
             clEnumValN(ttcore::MemorySpace::DeviceL1, "l1", "L1"),
             clEnumValN(ttcore::MemorySpace::DeviceDRAM, "dram", "DRAM")
-          )}]>
+          )}]>,
+      Option<"enableMulticastInference", "enable-multicast-inference", "bool", /*default=*/"true", "Enable automatic multicast inference for reduction operations">
   ];
 }
 

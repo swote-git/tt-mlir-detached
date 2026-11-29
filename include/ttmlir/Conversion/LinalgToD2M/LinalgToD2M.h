@@ -18,10 +18,16 @@ namespace mlir::tt {
 #define GEN_PASS_DECL_CONVERTLINALGTOD2M
 #include "ttmlir/Conversion/Passes.h.inc"
 
-void populateLinalgToD2MPatterns(
-    MLIRContext *ctx, RewritePatternSet &patterns, TypeConverter &typeConverter,
-    ttcore::MemorySpace defaultInputMemSpace,
-    ttcore::MemorySpace defaultOutputMemSpace);
+// Tensor-level rewrites that bring top-level linalg ops into the forms the
+// conversion lowers (see ConvertLinalgToD2M in Passes.td).
+void populateLinalgToD2MNormalizationPatterns(MLIRContext *ctx,
+                                              RewritePatternSet &patterns);
+
+void populateLinalgToD2MPatterns(MLIRContext *ctx, RewritePatternSet &patterns,
+                                 TypeConverter &typeConverter,
+                                 ttcore::MemorySpace defaultInputMemSpace,
+                                 ttcore::MemorySpace defaultOutputMemSpace,
+                                 bool enableMulticastInference);
 
 std::unique_ptr<OperationPass<ModuleOp>> createConvertLinalgToD2MPass();
 
